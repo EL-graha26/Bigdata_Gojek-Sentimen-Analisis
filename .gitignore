@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+data/*.parquet
+data/*.csv
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+.venv/
