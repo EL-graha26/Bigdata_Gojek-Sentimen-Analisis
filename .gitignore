@@ -1,8 +1,27 @@
+# Python & cache
 __pycache__/
-*.pyc
-data/*.parquet
-data/*.csv
-node_modules/
-frontend/dist/
-*.tsbuildinfo
+*.py[cod]
+*$py.class
+.pytest_cache/
 .venv/
+venv/
+*.log
+
+# Rahasia & environment lokal
+.env
+config/*.secret*
+
+# Data mentah berukuran besar dan berkas hasil antara
+data/*.parquet
+data/*.parquet/
+data/**/*.parquet
+data/*.csv
+!data/sample/*.csv
+
+# Model terlatih & keluaran besar
+results/tables/hasil_prediksi_lengkap.csv
+output/
+
+# Artefak IDE/OS
+.DS_Store
+Thumbs.db

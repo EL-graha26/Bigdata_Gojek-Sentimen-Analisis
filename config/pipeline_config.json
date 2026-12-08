@@ -1,0 +1,14 @@
+{
+  "random_seed": 0,
+  "train_ratio": 0.8,
+  "test_ratio": 0.2,
+  "num_features": 10000,
+  "max_iter": 10,
+  "cv_folds": 3,
+  "reg_params": [0.01, 0.1, 1.0],
+  "elastic_net_params": [0.0, 0.5, 1.0],
+  "hdfs_namenode_host": "localhost",
+  "hdfs_namenode_port": 9000,
+  "hdfs_raw_path": "hdfs://localhost:9000/bd_data/gojek_dataset/raw/reviews_gojek_raw.parquet",
+  "hdfs_processed_path": "hdfs://localhost:9000/bd_data/gojek_dataset/processed"
+}

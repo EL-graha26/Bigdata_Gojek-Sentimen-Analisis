@@ -8,7 +8,7 @@ services:
       - "9870:9870"
       - "9000:9000"
     env_file:
-      - ./config
+      - ./config/hadoop.env
     environment:
       ENSURE_NAMENODE_DIR: "/data/name"
     volumes:
@@ -23,7 +23,7 @@ services:
       - "9864:9864"
       - "9866:9866"
     env_file:
-      - ./config
+      - ./config/hadoop.env
     volumes:
       - hadoop_datanode:/data
 
@@ -35,7 +35,7 @@ services:
     ports:
       - "8088:8088"
     env_file:
-      - ./config
+      - ./config/hadoop.env
 
   nodemanager:
     image: apache/hadoop:3.3.6
@@ -43,7 +43,7 @@ services:
     hostname: nodemanager
     command: ["yarn", "nodemanager"]
     env_file:
-      - ./config
+      - ./config/hadoop.env
 
 volumes:
   hadoop_namenode:
