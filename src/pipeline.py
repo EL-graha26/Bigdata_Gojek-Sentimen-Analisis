@@ -1,121 +1,101 @@
-"""Orkestrator utama pipeline analisis sentimen Gojek (HDFS penuh atau sampel lokal)."""
+"""Orkestrator pipeline Big Data PySpark (Pre-Processing -> HDFS -> MLlib -> HDFS Output)."""
 
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 
-from src.config import RESULTS_DIR, TABLES_DIR, load_pipeline_config
-from src.evaluation import evaluate_and_export
+from src.config import load_pipeline_config
+from src.evaluation import evaluate_and_save_outputs
 from src.ingest import create_spark_session, load_raw_reviews
-from src.modeling import train_sentiment_model
-from src.preprocessing import preprocess_reviews, split_train_test
+from src.modeling import compute_class_weights, split_train_test, train_sentiment_model
+from src.preprocessing import preprocess_reviews, save_clean_reviews
 
 
-def run_pipeline(use_sample: bool = False) -> None:
-    """Menjalankan pipeline end-to-end dari ingesti, praproses, pelatihan, hingga evaluasi.
-
-    Args:
-        use_sample: Jika True, jalankan uji cepat menggunakan data/sample/ lokal
-            tanpa menulis ke HDFS atau menimpa hasil penuh di results/tables/.
+def run_pipeline(stage: str = "all") -> None:
+    """Menjalankan pipeline sesuai diagram arsitektur:
+    - stage="preprocess": Baca raw Parquet HDFS -> Preprocessing -> Simpan clean_reviews.parquet
+    - stage="train": Baca clean_reviews.parquet -> Split 80:20 -> ClassWeight -> NGram+TF-IDF+LR+CV -> Simpan /output/*.parquet
+    - stage="all": Menjalankan kedua tahap secara berurutan.
     """
     config = load_pipeline_config()
     spark = create_spark_session(
-        app_name=(
-            "GojekSentimentAnalysis_Sample"
-            if use_sample
-            else "GojekSentimentAnalysis_Hadoop"
-        )
+        app_name="GojekSentimentPipeline",
+        hdfs_host=config["hdfs_namenode_host"],
+        hdfs_port=int(config["hdfs_namenode_port"]),
     )
 
     try:
-        df_raw, raw_rows = load_raw_reviews(
-            spark,
-            hdfs_raw_path=config["hdfs_raw_path"],
-            use_sample=use_sample,
-        )
-        print(f"Baris terbaca: {raw_rows}")
+        raw_count = 0
+        if stage in ("all", "preprocess"):
+            df_raw, raw_count = load_raw_reviews(spark, config["hdfs_raw_path"])
+            df_clean, clean_count = preprocess_reviews(df_raw)
+            save_clean_reviews(df_clean, config["hdfs_clean_path"])
+            if stage == "preprocess":
+                print(f"[INFO] Tahap pre-processing selesai. Data bersih: {clean_count} baris.")
+                return
 
-        df_labeled, clean_rows = preprocess_reviews(df_raw)
-        print(f"Baris bersih siap diproses: {clean_rows}")
+        if stage in ("all", "train"):
+            # Selalu baca ulang dari clean_reviews.parquet di HDFS sesuai diagram arsitektur
+            print(f"[DEBUG][Pipeline] Memuat data bersih dari HDFS: {config['hdfs_clean_path']}")
+            df_clean = spark.read.parquet(config["hdfs_clean_path"]).cache()
+            clean_count = df_clean.count()
+            if raw_count == 0:
+                raw_count = clean_count
 
-        train_df, test_df, train_count, test_count = split_train_test(
-            df_labeled,
-            train_ratio=float(config["train_ratio"]),
-            test_ratio=float(config["test_ratio"]),
-            seed=int(config["random_seed"]),
-        )
-        print(f"Data latih: {train_count}, Data uji: {test_count}")
+            train_df, test_df, train_count, test_count = split_train_test(
+                df_clean,
+                train_ratio=float(config["train_ratio"]),
+                test_ratio=float(config["test_ratio"]),
+                seed=int(config["random_seed"]),
+            )
+            train_weighted, test_weighted = compute_class_weights(train_df, test_df)
 
-        print("Melatih model dengan GridSearch dan 3-Fold Cross-Validation...")
-        train_out = train_sentiment_model(train_df, test_df, config)
-        print(f"Parameter reg terbaik: {train_out['best_reg_param']}")
-        print(
-            f"Parameter elastic net terbaik: {train_out['best_elastic_net_param']}"
-        )
+            train_out = train_sentiment_model(train_weighted, test_weighted, config)
 
-        target_tables = (
-            RESULTS_DIR / "sample_run" / "tables" if use_sample else TABLES_DIR
-        )
-        eval_out = evaluate_and_export(
-            train_df=train_df,
-            predictions=train_out["predictions"],
-            evaluator=train_out["evaluator"],
-            best_lr=train_out["best_lr"],
-            hashing_tf=train_out["hashing_tf"],
-            label_labels=train_out["label_labels"],
-            grid_rows=train_out["grid_rows"],
-            raw_rows=raw_rows,
-            clean_rows=clean_rows,
-            train_count=train_count,
-            test_count=test_count,
-            best_reg_param=train_out["best_reg_param"],
-            best_elastic_net_param=train_out["best_elastic_net_param"],
-            tables_dir=target_tables,
-        )
+            evaluate_and_save_outputs(
+                spark=spark,
+                df_clean=df_clean,
+                predictions=train_out["predictions"],
+                evaluator=train_out["evaluator"],
+                label_labels=train_out["label_labels"],
+                raw_count=raw_count,
+                clean_count=clean_count,
+                train_count=train_count,
+                test_count=test_count,
+                best_reg_param=train_out["best_reg_param"],
+                best_cv_score=train_out["best_cv_score"],
+                hdfs_output_dir=config["hdfs_output_dir"],
+            )
 
-        print("Hasil evaluasi:")
-        for metric, value in eval_out["overall_metrics"].items():
-            print(f"  {metric}: {value:.4f}")
-
-        if use_sample:
-            sample_out = RESULTS_DIR / "sample_run"
-            model_dir = sample_out / "best_sentiment_model"
-            pred_dir = sample_out / "hasil_prediksi.parquet"
-            train_out["inference_model"].write().overwrite().save(str(model_dir))
-            eval_out["predictions_named"].select(
-                "label", "text", "prediction", "pred_label"
-            ).write.mode("overwrite").parquet(str(pred_dir))
-            print(f"Keluaran uji sampel tersimpan di {sample_out}")
-        else:
-            hdfs_processed = config["hdfs_processed_path"]
-            model_path = f"{hdfs_processed}/best_sentiment_model"
-            pred_path = f"{hdfs_processed}/hasil_prediksi.parquet"
+            # Simpan model terlatih untuk referensi/audit di HDFS
+            model_path = f"{config['hdfs_output_dir']}/best_sentiment_model"
             train_out["inference_model"].write().overwrite().save(model_path)
-            eval_out["predictions_named"].select(
-                "label", "text", "prediction", "pred_label"
-            ).write.mode("overwrite").parquet(pred_path)
-            print(f"Model dan hasil prediksi tersimpan di {hdfs_processed}")
-            print(f"Tabel evaluasi tersimpan di {target_tables}")
+            print(f"[INFO] Pipeline selesai. Output dan model tersimpan di {config['hdfs_output_dir']}")
 
-        train_df.unpersist()
-        test_df.unpersist()
+            df_clean.unpersist()
+            train_df.unpersist()
+            test_df.unpersist()
     finally:
         spark.stop()
 
 
 def main() -> None:
-    """Titik masuk CLI untuk menjalankan pipeline sentimen."""
+    """Titik masuk CLI.
+
+    [SENTUHAN MANUAL] Jalankan di dalam container `pyspark-jupyter`:
+      docker exec -it pyspark-jupyter python -m src.pipeline --stage all
+    """
     parser = argparse.ArgumentParser(
-        description="Pipeline Big Data Analisis Sentimen Ulasan Gojek"
+        description="Pipeline Big Data Analisis Sentimen Gojek (HDFS + PySpark MLlib)"
     )
     parser.add_argument(
-        "--local-sample",
-        action="store_true",
-        help="Jalankan uji cepat pada data/sample/ tanpa menulis ke HDFS",
+        "--stage",
+        choices=["all", "preprocess", "train"],
+        default="all",
+        help="Pilih tahap yang dijalankan (default: all)",
     )
     args = parser.parse_args()
-    run_pipeline(use_sample=args.local_sample)
+    run_pipeline(stage=args.stage)
 
 
 if __name__ == "__main__":

@@ -1,223 +1,190 @@
-"""Tahap evaluasi model dan penyimpanan ringkasan hasil ke results/tables/."""
+"""Tahap evaluasi model & ekspor tabel ringkas siap visualisasi ke HDFS /output/."""
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Any, Dict, List
 
-import pandas as pd
 from pyspark.ml.evaluation import MulticlassClassificationEvaluator
-from pyspark.ml.feature import HashingTF
-from pyspark.sql import DataFrame
-from pyspark.sql.functions import col, desc, explode, length, split, when
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql.functions import (
+    array_contains,
+    col,
+    count,
+    desc,
+    explode,
+    lit,
+    split,
+    when,
+)
 
-from src.config import CLASS_ORDER, STOPWORDS_ID, TABLES_DIR
+from src.config import CLASS_ORDER, COMPLAINT_CATEGORIES, STOPWORDS_ID
 
 
-def evaluate_and_export(
+def _build_pred_label_col(label_labels: List[str]):
+    """Memetakan indeks prediksi numerik kembali ke label teks."""
+    expr = when(col("prediction") == 0.0, label_labels[0])
+    for idx in range(1, len(label_labels)):
+        expr = expr.when(col("prediction") == float(idx), label_labels[idx])
+    return expr.otherwise("Tidak diketahui")
+
+
+def evaluate_and_save_outputs(
     *,
-    train_df: DataFrame,
+    spark: SparkSession,
+    df_clean: DataFrame,
     predictions: DataFrame,
     evaluator: MulticlassClassificationEvaluator,
-    best_lr: Any,
-    hashing_tf: HashingTF,
     label_labels: List[str],
-    grid_rows: List[Dict[str, float]],
-    raw_rows: int,
-    clean_rows: int,
+    raw_count: int,
+    clean_count: int,
     train_count: int,
     test_count: int,
     best_reg_param: float,
-    best_elastic_net_param: float,
-    tables_dir: Path = TABLES_DIR,
-) -> TupleDict:
-    """Menghitung seluruh metrik evaluasi dan mengekspor tabel hasil ke CSV/JSON.
+    best_cv_score: float,
+    hdfs_output_dir: str,
+) -> Dict[str, Any]:
+    """Menghitung metrik evaluasi & tabel agregasi ringkas lalu menyimpannya ke HDFS.
 
-    Args:
-        train_df: DataFrame latih untuk menghitung frekuensi kata fitur.
-        predictions: DataFrame hasil prediksi pada data uji.
-        evaluator: Evaluator multiclass PySpark.
-        best_lr: Model LogisticRegression terbaik hasil GridSearch.
-        hashing_tf: Stage HashingTF untuk memetakan indeks kata ke bobot koefisien.
-        label_labels: Urutan label kelas dari StringIndexer.
-        grid_rows: Hasil akurasi tiap kombinasi parameter GridSearch CV.
-        raw_rows: Jumlah baris data mentah.
-        clean_rows: Jumlah baris setelah pembersihan.
-        train_count: Jumlah baris data latih.
-        test_count: Jumlah baris data uji.
-        best_reg_param: Nilai regParam terbaik.
-        best_elastic_net_param: Nilai elasticNetParam terbaik.
-        tables_dir: Direktori penyimpanan berkas tabel hasil.
-
-    Returns:
-        Kamus berisi metrik keseluruhan dan DataFrame prediksi dengan nama label.
+    Seluruh tabel ditulis dalam format Parquet agar Container Streamlit dapat memuatnya
+    langsung ke memori secara instan menggunakan @st.cache_data.
     """
-    tables_dir.mkdir(parents=True, exist_ok=True)
-
-    grid_table = pd.DataFrame(grid_rows).sort_values("accuracy", ascending=False)
-    grid_table.insert(0, "rank", range(1, len(grid_table) + 1))
-    grid_table.to_csv(tables_dir / "hasil_gridsearch_cv.csv", index=False)
-
+    # 1. Metrik evaluasi keseluruhan pada Data Uji (20%)
     overall_metrics = {
-        "accuracy": evaluator.evaluate(
-            predictions, {evaluator.metricName: "accuracy"}
+        "accuracy": float(evaluator.evaluate(predictions, {evaluator.metricName: "accuracy"})),
+        "weighted_precision": float(
+            evaluator.evaluate(predictions, {evaluator.metricName: "weightedPrecision"})
         ),
-        "weighted_precision": evaluator.evaluate(
-            predictions, {evaluator.metricName: "weightedPrecision"}
+        "weighted_recall": float(
+            evaluator.evaluate(predictions, {evaluator.metricName: "weightedRecall"})
         ),
-        "weighted_recall": evaluator.evaluate(
-            predictions, {evaluator.metricName: "weightedRecall"}
-        ),
-        "f1_score": evaluator.evaluate(
-            predictions, {evaluator.metricName: "f1"}
-        ),
+        "weighted_f1": float(evaluator.evaluate(predictions, {evaluator.metricName: "f1"})),
     }
+    print(f"[DEBUG][Eval] Metrik Uji (20%): {overall_metrics}")
 
-    class_metrics = []
-    for index, name in enumerate(label_labels):
-        label_index = float(index)
-        class_metrics.append(
+    metrics_df = spark.createDataFrame(
+        [
             {
-                "Sentimen": name,
-                "Precision": evaluator.evaluate(
-                    predictions,
-                    {
-                        evaluator.metricName: "precisionByLabel",
-                        evaluator.metricLabel: label_index,
-                    },
-                ),
-                "Recall": evaluator.evaluate(
-                    predictions,
-                    {
-                        evaluator.metricName: "recallByLabel",
-                        evaluator.metricLabel: label_index,
-                    },
-                ),
-                "F1-Score": evaluator.evaluate(
-                    predictions,
-                    {
-                        evaluator.metricName: "fMeasureByLabel",
-                        evaluator.metricLabel: label_index,
-                    },
-                ),
+                "accuracy": overall_metrics["accuracy"],
+                "weighted_precision": overall_metrics["weighted_precision"],
+                "weighted_recall": overall_metrics["weighted_recall"],
+                "weighted_f1": overall_metrics["weighted_f1"],
+                "best_reg_param": float(best_reg_param),
+                "best_cv_score": float(best_cv_score),
+                "raw_count": int(raw_count),
+                "clean_count": int(clean_count),
+                "train_count": int(train_count),
+                "test_count": int(test_count),
             }
-        )
-    pd.DataFrame(class_metrics).to_csv(
-        tables_dir / "evaluasi_per_kelas.csv", index=False
-    )
-
-    pred_expr = when(col("prediction") == 0.0, label_labels[0])
-    for idx in range(1, len(label_labels)):
-        pred_expr = pred_expr.when(col("prediction") == float(idx), label_labels[idx])
-    predicted_label = pred_expr.otherwise("Tidak diketahui")
-
-    predictions_named = predictions.withColumn("pred_label", predicted_label)
-
-    actual_counts = (
-        predictions_named.groupBy("label")
-        .count()
-        .toPandas()
-        .set_index("label")["count"]
-    )
-    predicted_counts = (
-        predictions_named.groupBy("pred_label")
-        .count()
-        .toPandas()
-        .set_index("pred_label")["count"]
-    )
-    distribution = pd.DataFrame(
-        {
-            "Sentimen": CLASS_ORDER,
-            "Aktual (Data Uji)": [
-                int(actual_counts.get(name, 0)) for name in CLASS_ORDER
-            ],
-            "Prediksi Model": [
-                int(predicted_counts.get(name, 0)) for name in CLASS_ORDER
-            ],
-        }
-    )
-    distribution.to_csv(
-        tables_dir / "ringkasan_distribusi_sentimen.csv", index=False
-    )
-
-    confusion_rows = (
-        predictions_named.groupBy("label", "pred_label").count().toPandas()
-    )
-    confusion_matrix = pd.DataFrame(0, index=CLASS_ORDER, columns=CLASS_ORDER)
-    for _, row in confusion_rows.iterrows():
-        if row["label"] in CLASS_ORDER and row["pred_label"] in CLASS_ORDER:
-            confusion_matrix.loc[row["label"], row["pred_label"]] = int(
-                row["count"]
-            )
-    confusion_matrix.to_csv(tables_dir / "ringkasan_confusion_matrix.csv")
-
-    sample_predictions = (
-        predictions_named.select(
-            col("label").alias("actual_label"),
-            "text",
-            "pred_label",
-            (col("label") == col("pred_label")).alias("is_correct"),
-        )
-        .limit(1000)
-        .toPandas()
-    )
-    sample_predictions.to_csv(
-        tables_dir / "sampel_prediksi.csv", index=False
-    )
-
-    word_counts = (
-        train_df.select(explode(split(col("text"), "\\s+")).alias("word"))
-        .filter((length(col("word")) > 2) & (~col("word").isin(STOPWORDS_ID)))
-        .groupBy("word")
-        .count()
-        .orderBy(desc("count"))
-        .limit(10000)
-        .collect()
-    )
-    coefficient_matrix = best_lr.coefficientMatrix.toArray()
-    feature_weights = []
-    for class_index, sentiment in enumerate(label_labels):
-        weights = [
-            {
-                "sentiment": sentiment,
-                "word": row["word"],
-                "coefficient": float(
-                    coefficient_matrix[class_index][
-                        hashing_tf.indexOf(row["word"])
-                    ]
-                ),
-            }
-            for row in word_counts
         ]
-        feature_weights.extend(
-            sorted(weights, key=lambda item: item["coefficient"], reverse=True)[
-                :100
-            ]
+    )
+    metrics_df.write.mode("overwrite").parquet(f"{hdfs_output_dir}/dashboard_metrics.parquet")
+
+    # 2. Metrik per kelas untuk Grouped Bar Chart (Tab 2)
+    per_class_rows = []
+    for idx, name in enumerate(label_labels):
+        lbl_idx = float(idx)
+        per_class_rows.append(
+            {
+                "sentiment": name,
+                "precision": float(
+                    evaluator.evaluate(
+                        predictions,
+                        {evaluator.metricName: "precisionByLabel", evaluator.metricLabel: lbl_idx},
+                    )
+                ),
+                "recall": float(
+                    evaluator.evaluate(
+                        predictions,
+                        {evaluator.metricName: "recallByLabel", evaluator.metricLabel: lbl_idx},
+                    )
+                ),
+                "f1_score": float(
+                    evaluator.evaluate(
+                        predictions,
+                        {evaluator.metricName: "fMeasureByLabel", evaluator.metricLabel: lbl_idx},
+                    )
+                ),
+            }
         )
-    pd.DataFrame(feature_weights).to_csv(
-        tables_dir / "bobot_fitur_model.csv", index=False
+    spark.createDataFrame(per_class_rows).write.mode("overwrite").parquet(
+        f"{hdfs_output_dir}/evaluasi_per_kelas.parquet"
     )
 
-    pipeline_summary = {
-        "raw_count": int(raw_rows),
-        "clean_count": int(clean_rows),
-        "train_count": int(train_count),
-        "test_count": int(test_count),
-        "accuracy": round(float(overall_metrics["accuracy"]) * 100, 2),
-        "f1_score": round(float(overall_metrics["f1_score"]) * 100, 2),
-        "best_reg_param": best_reg_param,
-        "best_elastic_net_param": best_elastic_net_param,
-    }
-    (tables_dir / "ringkasan_pipeline.json").write_text(
-        json.dumps(pipeline_summary, indent=2), encoding="utf-8"
+    # 3. Confusion Matrix 3x3 pada Data Uji (Tab 2)
+    predictions_named = predictions.withColumn("pred_label", _build_pred_label_col(label_labels))
+    cm_counts = predictions_named.groupBy(
+        col("label").alias("actual_label"), col("pred_label")
+    ).count()
+    cm_map = {(r["actual_label"], r["pred_label"]): int(r["count"]) for r in cm_counts.collect()}
+    cm_full_rows = [
+        {"actual_label": act, "pred_label": pred, "count": cm_map.get((act, pred), 0)}
+        for act in CLASS_ORDER
+        for pred in CLASS_ORDER
+    ]
+    spark.createDataFrame(cm_full_rows).write.mode("overwrite").parquet(
+        f"{hdfs_output_dir}/confusion_matrix.parquet"
     )
 
-    return {
-        "overall_metrics": overall_metrics,
-        "predictions_named": predictions_named,
-        "pipeline_summary": pipeline_summary,
-    }
+    # 4. Distribusi sentimen keseluruhan data bersih untuk KPI & Donut Chart (Tab 1)
+    dist_df = (
+        df_clean.groupBy(col("label").alias("sentiment"))
+        .agg(count("*").alias("count"))
+        .withColumn("percentage", (col("count") / lit(float(clean_count))) * 100.0)
+    )
+    dist_df.write.mode("overwrite").parquet(f"{hdfs_output_dir}/distribusi_sentimen.parquet")
 
+    # 5. Tren sentimen per versi rilis (appVersion) untuk Line Chart (Tab 1)
+    # Ambil maksimal 15 versi dengan jumlah ulasan terbanyak (mengabaikan "unknown")
+    top_versions = (
+        df_clean.filter(col("appVersion") != "unknown")
+        .groupBy("appVersion")
+        .agg(count("*").alias("total_version_reviews"))
+        .orderBy(desc("total_version_reviews"))
+        .limit(15)
+    )
+    tren_df = (
+        df_clean.join(top_versions, on="appVersion", how="inner")
+        .groupBy("appVersion", "total_version_reviews", col("label").alias("sentiment"))
+        .agg(count("*").alias("count"))
+        .withColumn("percentage", (col("count") / col("total_version_reviews")) * 100.0)
+    )
+    tren_df.write.mode("overwrite").parquet(f"{hdfs_output_dir}/tren_versi.parquet")
 
-TupleDict = Dict[str, Any]
+    # 6. WordCloud keluhan dari ulasan Negatif (Tab 1)
+    neg_df = df_clean.filter(col("label") == "Negatif").cache()
+    neg_total = max(neg_df.count(), 1)
+    wordcloud_df = (
+        neg_df.select(explode(split(col("stopwords_string"), r"\s+")).alias("word"))
+        .filter((col("word") != "") & (~col("word").isin(STOPWORDS_ID)))
+        .groupBy("word")
+        .agg(count("*").alias("count"))
+        .orderBy(desc("count"))
+        .limit(150)
+    )
+    wordcloud_df.write.mode("overwrite").parquet(f"{hdfs_output_dir}/wordcloud_keluhan.parquet")
+
+    # 7. Ringkasan rekomendasi prioritas berbasis kategori keluhan di ulasan Negatif (Tab 1)
+    priority_rows = []
+    for item in COMPLAINT_CATEGORIES:
+        cond = None
+        for kw in item["keywords"]:
+            kw_match = array_contains(col("filtered_words"), kw)
+            cond = kw_match if cond is None else (cond | kw_match)
+        matched_count = neg_df.filter(cond).count() if cond is not None else 0
+        priority_rows.append(
+            {
+                "kategori": item["kategori"],
+                "keluhan_count": int(matched_count),
+                "persentase_negatif": round((matched_count / neg_total) * 100.0, 2),
+                "rekomendasi": item["rekomendasi"],
+            }
+        )
+    neg_df.unpersist()
+
+    priority_rows.sort(key=lambda x: x["keluhan_count"], reverse=True)
+    spark.createDataFrame(priority_rows).write.mode("overwrite").parquet(
+        f"{hdfs_output_dir}/rekomendasi_prioritas.parquet"
+    )
+
+    print(f"[DEBUG][Eval] Seluruh tabel agregasi berhasil disimpan ke {hdfs_output_dir}/")
+    return overall_metrics

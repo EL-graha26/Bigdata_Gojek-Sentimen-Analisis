@@ -1,19 +1,23 @@
 services:
+  # 1. Container NameNode: menyimpan metadata dan peta lokasi blok HDFS
   namenode:
     image: apache/hadoop:3.3.6
     container_name: namenode
     hostname: namenode
     command: ["hdfs", "namenode"]
     ports:
-      - "9870:9870"
-      - "9000:9000"
+      - "9870:9870" # Web UI HDFS NameNode
+      - "9000:9000" # Port RPC HDFS
     env_file:
       - ./config/hadoop.env
     environment:
       ENSURE_NAMENODE_DIR: "/data/name"
     volumes:
       - hadoop_namenode:/data
+      # Mount folder ./data lokal agar upload parquet ke HDFS lebih mudah
+      - ./data:/workspace_data
 
+  # 2. Container DataNode: penyimpanan blok fisik file Parquet
   datanode:
     image: apache/hadoop:3.3.6
     container_name: datanode
@@ -24,26 +28,81 @@ services:
       - "9866:9866"
     env_file:
       - ./config/hadoop.env
+    depends_on:
+      - namenode
     volumes:
       - hadoop_datanode:/data
 
-  resourcemanager:
-    image: apache/hadoop:3.3.6
-    container_name: resourcemanager
-    hostname: resourcemanager
-    command: ["yarn", "resourcemanager"]
+  # 3. Container PySpark & JupyterLab: pemrosesan, tuning, dan evaluasi MLlib
+  pyspark-jupyter:
+    build: .
+    container_name: pyspark-jupyter
+    hostname: pyspark-jupyter
     ports:
-      - "8088:8088"
+      - "8888:8888" # JupyterLab UI
+      - "4040:4040" # Spark Web UI (untuk debugging DAG/job manual)
     env_file:
-      - ./config/hadoop.env
+      - ./config/contoh.env
+    environment:
+      # Override host agar mengarah ke service Docker `namenode`
+      HDFS_NAMENODE_HOST: "namenode"
+      HDFS_NAMENODE_PORT: "9000"
+      HDFS_RAW_PATH: "hdfs://namenode:9000/data/raw_reviews.parquet"
+      HDFS_CLEAN_PATH: "hdfs://namenode:9000/data/clean_reviews.parquet"
+      HDFS_OUTPUT_DIR: "hdfs://namenode:9000/output"
+      # [SENTUHAN MANUAL] Sesuaikan alokasi RAM driver Spark dengan kapasitas perangkat Anda
+      SPARK_DRIVER_MEMORY: "4g"
+      PYTHONPATH: "/app"
+      PYSPARK_PYTHON: "python3"
+      PYSPARK_DRIVER_PYTHON: "python3"
+    volumes:
+      - .:/app
+    working_dir: /app
+    depends_on:
+      - namenode
+      - datanode
+    # [SENTUHAN MANUAL] Token JupyterLab dikosongkan untuk kemudahan lokal; atur token jika dipublikasikan
+    command:
+      [
+        "jupyter",
+        "lab",
+        "--ip=0.0.0.0",
+        "--port=8888",
+        "--no-browser",
+        "--allow-root",
+        "--IdentityProvider.token="
+      ]
 
-  nodemanager:
-    image: apache/hadoop:3.3.6
-    container_name: nodemanager
-    hostname: nodemanager
-    command: ["yarn", "nodemanager"]
+  # 4. Container Streamlit: menarik tabel agregasi HDFS & menampilkan dasbor
+  streamlit:
+    build: .
+    container_name: streamlit
+    hostname: streamlit
+    ports:
+      - "8501:8501" # Streamlit Dashboard UI
     env_file:
-      - ./config/hadoop.env
+      - ./config/contoh.env
+    environment:
+      HDFS_NAMENODE_HOST: "namenode"
+      HDFS_NAMENODE_PORT: "9000"
+      HDFS_OUTPUT_DIR: "hdfs://namenode:9000/output"
+      # [SENTUHAN MANUAL] Sesuaikan memori Spark reader di container Streamlit jika perlu
+      SPARK_DRIVER_MEMORY: "2g"
+      PYTHONPATH: "/app"
+    volumes:
+      - .:/app
+    working_dir: /app
+    depends_on:
+      - namenode
+      - datanode
+    command:
+      [
+        "streamlit",
+        "run",
+        "src/dashboard.py",
+        "--server.address=0.0.0.0",
+        "--server.port=8501"
+      ]
 
 volumes:
   hadoop_namenode:

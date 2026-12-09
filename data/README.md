@@ -8,10 +8,9 @@
 - **Data Sintetis / Augmentasi**: Tidak ada data sintetis maupun augmentasi. Sampel pada `data/sample/reviews_gojek_sample.csv` merupakan cuplikan acak terstratifikasi (`seed=0`, 100 Positif, 100 Netral, 100 Negatif) dari dataset asli.
 
 ## 2. Ukuran dan Lokasi Penyimpanan
-- `data/reviews_gojek_raw.parquet`: ~74,5 MB (`448.600` baris, `11` kolom) — dikecualikan via `.gitignore`.
-- `data/ulasan-gojek.csv`: ~58,8 MB — dikecualikan via `.gitignore`.
-- `data/sample/reviews_gojek_sample.csv`: 300 baris (~45 KB) — **tersedia di repositori** untuk uji cepat pipeline tanpa HDFS.
-- Untuk menjalankan pipeline penuh di Hadoop HDFS, unggah `reviews_gojek_raw.parquet` ke `/bd_data/gojek_dataset/raw/` menggunakan `scripts/prepare_hdfs.sh`.
+- `data/raw_reviews.parquet`: dataset mentah hasil scraping Google Play Store — dikecualikan via `.gitignore`.
+- `data/sample/reviews_gojek_sample.csv`: 300 baris (~45 KB) — **tersedia di repositori** untuk eksplorasi cepat.
+- Untuk menjalankan pipeline penuh di Hadoop HDFS, unggah `data/raw_reviews.parquet` ke `/data/raw_reviews.parquet` di HDFS (lihat panduan pada `README.md`).
 
 ## 3. Skema Kolom
 

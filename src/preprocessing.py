@@ -1,76 +1,102 @@
-"""Tahap praproses teks, anonimisasi kolom PII, dan pemisahan data."""
+"""Tahap Data Pre-Processing PySpark sesuai alur diagram arsitektur."""
 
 from __future__ import annotations
 
 from typing import Tuple
 
+from pyspark.ml.feature import StopWordsRemover, Tokenizer
 from pyspark.sql import DataFrame
-from pyspark.sql.functions import col, lower, regexp_replace, trim, when
+from pyspark.sql.functions import (
+    array_join,
+    col,
+    length,
+    lit,
+    lower,
+    regexp_replace,
+    trim,
+    when,
+)
+
+from src.config import PII_COLUMNS, SLANG_MAP, STOPWORDS_ID
 
 
 def preprocess_reviews(df_raw: DataFrame) -> Tuple[DataFrame, int]:
-    """Membersihkan teks ulasan, menghapus duplikat, dan memetakan label sentimen.
-
-    Hanya mempertahankan kolom non-PII ('label' dan 'text') agar mematuhi
-    prinsip pelindungan data pribadi.
-
-    Args:
-        df_raw: DataFrame ulasan mentah.
-
-    Returns:
-        Tuple berisi (DataFrame berlabel siap latih, jumlah baris bersih).
+    """Menjalankan 6 langkah Data Pre-Processing sesuai diagram:
+    1. Deduplikasi & hapus kolom informasi pribadi (PII)
+    2. Imputasi nilai kosong (appVersion dan content)
+    3. Regex cleaning (URL, simbol, emoji, angka panjang), case folding, normalisasi teks
+    4. Tokenisasi, custom stopwords, & gabung ke kolom `stopwords_string`
+    5. Pelabelan 3 kelas (Negatif, Netral, Positif)
+    6. Menghapus baris yang memiliki nilai kosong / teks kosong
     """
-    df_clean = (
-        df_raw.dropna(subset=["content", "score"])
-        .dropDuplicates(["content", "at"])
+    # 1. Deduplikasi & hapus kolom informasi pribadi (PII)
+    cols_to_drop = [c for c in PII_COLUMNS if c in df_raw.columns]
+    df_no_pii = df_raw.drop(*cols_to_drop)
+    dedup_keys = ["content", "at"] if "at" in df_no_pii.columns else ["content"]
+    df_dedup = df_no_pii.dropDuplicates(dedup_keys)
+
+    # 2. Imputasi nilai kosong untuk `appVersion` dan `content`
+    if "appVersion" not in df_dedup.columns:
+        df_dedup = df_dedup.withColumn("appVersion", lit("unknown"))
+    df_imputed = (
+        df_dedup.fillna({"appVersion": "unknown", "content": ""})
         .withColumn(
-            "clean_text",
-            trim(
-                regexp_replace(
-                    lower(col("content")), "[^a-zA-Z\\s]", " "
-                )
+            "appVersion",
+            when(trim(col("appVersion")) == "", lit("unknown")).otherwise(
+                trim(col("appVersion"))
             ),
         )
-        .filter(col("clean_text") != "")
     )
-    clean_rows = df_clean.count()
 
-    df_labeled = (
-        df_clean.withColumn(
-            "label",
-            when(col("score").isin(1, 2), "Negatif")
-            .when(col("score") == 3, "Netral")
-            .when(col("score").isin(4, 5), "Positif"),
+    # 3. Case folding, regex cleaning (URL, angka panjang, simbol/emoji), & normalisasi slang
+    cleaned_col = lower(col("content"))
+    cleaned_col = regexp_replace(cleaned_col, r"https?://\S+|www\.\S+", " ")
+    cleaned_col = regexp_replace(cleaned_col, r"\b\d{4,}\b", " ")
+    cleaned_col = regexp_replace(cleaned_col, r"[^a-z\s]", " ")
+    cleaned_col = trim(regexp_replace(cleaned_col, r"\s+", " "))
+
+    df_cleaned = df_imputed.withColumn("text", cleaned_col)
+    for slang, formal in SLANG_MAP.items():
+        # Penggantian batas kata agar tidak merusak substring di dalam kata lain
+        df_cleaned = df_cleaned.withColumn(
+            "text", regexp_replace(col("text"), rf"\b{slang}\b", formal)
         )
-        .dropna(subset=["label"])
-        .select(col("label"), col("clean_text").alias("text"))
+    df_cleaned = df_cleaned.withColumn(
+        "text", trim(regexp_replace(col("text"), r"\s+", " "))
     )
-    return df_labeled, clean_rows
 
+    # 4. Tokenisasi, Custom Stopwords, & gabung ke `stopwords_string`
+    tokenizer = Tokenizer(inputCol="text", outputCol="words")
+    df_tokens = tokenizer.transform(df_cleaned)
 
-def split_train_test(
-    df_labeled: DataFrame,
-    train_ratio: float = 0.8,
-    test_ratio: float = 0.2,
-    seed: int = 0,
-) -> Tuple[DataFrame, DataFrame, int, int]:
-    """Memisahkan dataset menjadi data latih dan data uji sebelum fitting fitur.
-
-    Pemisahan dilakukan sebelum tahap TF-IDF dan StringIndexer agar tidak
-    terjadi kebocoran data (data leakage) dari data uji ke data latih.
-
-    Args:
-        df_labeled: DataFrame bersih dengan kolom 'label' dan 'text'.
-        train_ratio: Proporsi data latih.
-        test_ratio: Proporsi data uji.
-        seed: Seed acak agar pemisahan dapat direproduksi.
-
-    Returns:
-        Tuple berisi (train_df, test_df, train_count, test_count).
-    """
-    train_df, test_df = df_labeled.randomSplit(
-        [train_ratio, test_ratio], seed=seed
+    remover = StopWordsRemover(
+        inputCol="words", outputCol="filtered_words", stopWords=STOPWORDS_ID
     )
-    train_df.cache()
-    test_df.cache()
-    return train_df, test_df, train_df.count(), test_df.count()
+    df_stopped = remover.transform(df_tokens).withColumn(
+        "stopwords_string", trim(array_join(col("filtered_words"), " "))
+    )
+
+    # 5. Pelabelan 3 kelas berdasarkan rating `score`
+    df_labeled = df_stopped.withColumn(
+        "label",
+        when(col("score").isin(1, 2), "Negatif")
+        .when(col("score") == 3, "Netral")
+        .when(col("score").isin(4, 5), "Positif"),
+    )
+
+    # 6. Menghapus baris yang memiliki nilai kosong atau teks bersih kosong
+    df_final = (
+        df_labeled.dropna(subset=["label", "text", "stopwords_string", "appVersion"])
+        .filter(length(col("stopwords_string")) > 0)
+        .select("label", "text", "filtered_words", "stopwords_string", "appVersion", "score")
+    )
+
+    clean_rows = df_final.count()
+    print(f"[DEBUG][Preprocess] Jumlah baris bersih siap simpan: {clean_rows}")
+    return df_final, clean_rows
+
+
+def save_clean_reviews(df_clean: DataFrame, hdfs_clean_path: str) -> None:
+    """Menyimpan data bersih ke HDFS dalam format Parquet."""
+    print(f"[DEBUG][Preprocess] Menyimpan data bersih ke: {hdfs_clean_path}")
+    df_clean.write.mode("overwrite").parquet(hdfs_clean_path)
